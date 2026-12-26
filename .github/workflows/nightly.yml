@@ -1,0 +1,434 @@
+
+name: QUANT Nightly Builds
+
+on:
+  push:
+    branches:
+      - main
+
+  schedule:
+    - cron: "0 0 * * *"
+
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  RELEASE_TAG: nightly-${{ github.run_number }}-${{ github.run_attempt }}
+
+jobs:
+
+  windows:
+    name: Windows x64 Build
+    runs-on: windows-latest
+    timeout-minutes: 90
+
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Download matching Windows runtime tools
+        shell: pwsh
+        run: |
+          $version = [regex]::Match(
+            (Get-Content Cargo.toml -Raw),
+            '(?m)^version\s*=\s*"([^"]+)"'
+          ).Groups[1].Value
+
+          if (!$version) {
+            throw "Could not read Cargo.toml version"
+          }
+
+          $headers = @{
+            Accept = "application/vnd.github+json"
+            "User-Agent" = "QUANT103-GitHub-Actions"
+            "X-GitHub-Api-Version" = "2022-11-28"
+          }
+
+          $release = Invoke-RestMethod `
+            -Uri "https://api.github.com/repos/noqter/QUANT/releases/tags/v$version" `
+            -Headers $headers
+
+          $asset = $release.assets |
+            Where-Object {
+              $_.name -eq "QUANT-$version-Windows-x64.zip"
+            } |
+            Select-Object -First 1
+
+          if (!$asset) {
+            throw "Matching upstream Windows runtime archive not found"
+          }
+
+          $archive = Join-Path $env:RUNNER_TEMP "quant-runtime.zip"
+          $runtimeRoot = Join-Path $env:RUNNER_TEMP "quant-runtime"
+
+          & curl.exe --fail --location --retry 3 --retry-all-errors `
+            $asset.browser_download_url `
+            --output $archive
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Runtime download failed"
+          }
+
+          $actual = (Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          $expected = $asset.digest -replace '^sha256:', ''
+
+          if (!$expected -or $actual -ne $expected.ToLowerInvariant()) {
+            throw "Runtime archive SHA256 verification failed"
+          }
+
+          Expand-Archive -LiteralPath $archive -DestinationPath $runtimeRoot -Force
+
+          $runtimeTools = Join-Path $runtimeRoot "QUANT\tools"
+
+          if (!(Test-Path $runtimeTools)) {
+            throw "Runtime tools directory missing from archive"
+          }
+
+          New-Item -ItemType Directory -Path "tools" -Force | Out-Null
+
+          Get-ChildItem -LiteralPath $runtimeTools -File |
+            ForEach-Object {
+              Copy-Item -LiteralPath $_.FullName -Destination "tools" -Force
+            }
+
+          "QUANT_VERSION=$version" >> $env:GITHUB_ENV
+
+      - name: Check Windows sources
+        run: cargo check --locked --all-targets
+
+      - name: Test capture recovery
+        run: cargo test --locked --bin QUANT desktop_access_returns_after_unlock
+
+      - name: Test map layout
+        run: cargo test --locked --bin QUANT storage::layout_ratios
+
+      - name: Test update prompts
+        run: cargo test --locked --bin QUANT "updates::"
+
+      - name: Test display profiles and map changes
+        run: cargo test --locked --bin QUANT -- profile_updates_and_visibility recycle_updates_map_without_touching_disk
+
+      - name: Build Windows application
+        shell: pwsh
+        run: |
+          .\sestavit.ps1
+
+          if (!(Test-Path "target\release\QUANT.exe")) {
+            throw "QUANT.exe was not produced"
+          }
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Windows compilation failed"
+          }
+
+      - name: Verify Windows package
+        shell: pwsh
+        run: |
+          $check = Start-Process `
+            -FilePath ".\QUANT.exe" `
+            -ArgumentList "--check-package" `
+            -Wait `
+            -PassThru `
+            -WindowStyle Hidden
+
+          if ($check.ExitCode -ne 0) {
+            throw "Windows package verification failed"
+          }
+
+      - name: Build portable Windows ZIP
+        shell: pwsh
+        run: |
+          .\portable.ps1 -Destination ".\dist"
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Portable package creation failed"
+          }
+
+      - name: Install WiX
+        shell: pwsh
+        run: |
+          dotnet tool install --global wix --version 4.0.6
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "WiX installation failed"
+          }
+
+          $env:PATH = "$env:USERPROFILE\.dotnet\tools;$env:PATH"
+
+          wix extension add WixToolset.Bal.wixext/4.0.6
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "WiX extension installation failed"
+          }
+
+      - name: Configure Windows installer download URL
+        shell: pwsh
+        run: |
+          $path = "installer\Bundle.wxs"
+          $bundle = [System.IO.File]::ReadAllText($path)
+
+          $oldUrl = 'https://github.com/noqter/QUANT/releases/download/v$(var.Version)/QUANT-Setup.msi'
+
+          $newUrl = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/$env:RELEASE_TAG/QUANT-Setup.msi"
+
+          if (!$bundle.Contains($oldUrl)) {
+            throw "Could not find the original installer download URL"
+          }
+
+          $bundle = $bundle.Replace($oldUrl, $newUrl)
+
+          [System.IO.File]::WriteAllText(
+            $path,
+            $bundle,
+            [System.Text.UTF8Encoding]::new($false)
+          )
+
+      - name: Build Windows installers
+        shell: pwsh
+        run: |
+          $zip = Get-ChildItem ".\dist" -Filter "QUANT-*-Windows-x64.zip" |
+            Select-Object -First 1
+
+          if (!$zip) {
+            throw "Portable ZIP not found"
+          }
+
+          .\installer\build.ps1 -Archive $zip.FullName
+
+          if (!(Test-Path ".\dist\QUANT-Setup.exe")) {
+            throw "Windows setup executable missing"
+          }
+
+          if (!(Test-Path ".\dist\QUANT-Setup.msi")) {
+            throw "Windows MSI missing"
+          }
+
+      - name: Upload Windows release files
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-release-assets
+          path: |
+            dist/QUANT-*-Windows-x64.zip
+            dist/QUANT-Setup.exe
+            dist/QUANT-Setup.msi
+          if-no-files-found: error
+          retention-days: 7
+
+  linux:
+    name: Linux x86_64 Build
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install build and test packages
+        run: |
+          sudo apt-get update
+
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libasound2-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libx11-dev \
+            libgl1-mesa-dev \
+            libegl1-mesa-dev \
+            ffmpeg \
+            desktop-file-utils \
+            xvfb \
+            xdotool \
+            imagemagick \
+            libgl1-mesa-dri \
+            libxkbcommon-x11-0 \
+            libxcursor1 \
+            libxi6 \
+            poppler-utils \
+            tesseract-ocr \
+            ghostscript \
+            libreoffice-writer-nogui
+
+      - name: Test shared engine
+        env:
+          QUANT_DOCS: 1
+        run: cargo test --locked --lib -- --skip tests::pictures
+
+      - name: Test Linux application
+        run: cargo test --locked --bin quant-linux
+
+      - name: Download linuxdeploy
+        env:
+          URL: https://github.com/linuxdeploy/linuxdeploy/releases/download/1-alpha-20251107-1/linuxdeploy-x86_64.AppImage
+          SHA256: c20cd71e3a4e3b80c3483cef793cda3f4e990aca14014d23c544ca3ce1270b4d
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/linuxdeploy" "$URL"
+
+          echo "$SHA256  $RUNNER_TEMP/linuxdeploy" | sha256sum -c -
+
+          chmod +x "$RUNNER_TEMP/linuxdeploy"
+
+      - name: Build Linux AppImage
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: 1
+        run: |
+          desktop-file-validate packaging/linux/quant-linux.desktop
+
+          LINUXDEPLOY="$RUNNER_TEMP/linuxdeploy" \
+            bash packaging/linux/build-appimage.sh
+
+          APPIMAGE=$(find dist -maxdepth 1 -name '*.AppImage' -print -quit)
+
+          if [ -z "$APPIMAGE" ]; then
+            echo "AppImage was not generated"
+            exit 1
+          fi
+
+          cp "$APPIMAGE" dist/QUANT-Linux-x86_64.AppImage
+
+      - name: Upload Linux release files
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-release-assets
+          path: |
+            dist/*.AppImage
+          if-no-files-found: error
+          retention-days: 7
+
+  linux-smoke:
+    name: Linux AppImage Smoke Test
+    needs: linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+
+    permissions:
+      contents: read
+
+    steps:
+      - name: Download AppImage
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-release-assets
+          path: dist
+
+      - name: Install smoke test packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb xdotool imagemagick
+
+      - name: Start AppImage and test window
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: 1
+          LIBGL_ALWAYS_SOFTWARE: 1
+        run: |
+          chmod +x dist/*.AppImage
+
+          Xvfb :9 -screen 0 1280x800x24 &
+          sleep 2
+
+          export DISPLAY=:9
+
+          dist/QUANT-Linux-x86_64.AppImage &
+          app=$!
+
+          trap 'kill "$app" 2>/dev/null || true' EXIT
+
+          sleep 15
+
+          kill -0 "$app"
+
+          xdotool search --name QUANT
+
+          import -window root window.png
+
+          test "$(identify -format %k window.png)" -gt 100
+
+  publish-nightly:
+    name: Create Nightly Draft Release
+    needs:
+      - windows
+      - linux-smoke
+
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download Windows packages
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-release-assets
+          path: release-assets/windows
+
+      - name: Download Linux packages
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-release-assets
+          path: release-assets/linux
+
+      - name: Generate SHA256 checksums
+        run: |
+          cd release-assets
+
+          find windows linux -type f -print0 |
+            sort -z |
+            xargs -0 sha256sum > SHA256SUMS
+
+          echo "Release assets:"
+          find windows linux -type f
+
+      - name: Create Nightly Draft Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$RELEASE_TAG" \
+            release-assets/windows/* \
+            release-assets/linux/* \
+            release-assets/SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "QUANT Nightly $RELEASE_TAG" \
+            --notes "Automated QUANT nightly build.
+
+          Commit: $GITHUB_SHA
+
+          Includes Windows x64 installers and portable ZIP, plus Linux x86_64 AppImage.
+
+          This is a draft prerelease. Review the assets and publish it when ready." \
+            --draft \
+            --prerelease
+
+          RELEASE_URL=$(gh release view "$RELEASE_TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --json url \
+            --jq .url)
+
+          echo "## Nightly draft created" >> "$GITHUB_STEP_SUMMARY"
+          echo "$RELEASE_URL" >> "$GITHUB_STEP_SUMMARY"
