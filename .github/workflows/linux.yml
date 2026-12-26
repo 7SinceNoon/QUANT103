@@ -41,7 +41,7 @@ jobs:
           APPIMAGE_EXTRACT_AND_RUN: 1
         run: |
           desktop-file-validate packaging/linux/quant-linux.desktop
-          LINUXDEPLOY="$RUNNER_TEMP/linuxdeploy" packaging/linux/build-appimage.sh
+          LINUXDEPLOY="$RUNNER_TEMP/linuxdeploy" bash packaging/linux/build-appimage.sh
           dist/QUANT-*-x86_64.AppImage --version
           dist/QUANT-*-x86_64.AppImage --list-tools
       - name: Open the window
