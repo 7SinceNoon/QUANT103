@@ -21,7 +21,7 @@ jobs:
 
   windows:
     name: Windows x64 Build
-    runs-on: windows-latest
+    runs-on: windows-2022
     timeout-minutes: 90
 
     permissions:
@@ -44,6 +44,8 @@ jobs:
       - name: Download matching Windows runtime tools
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
+
           $version = [regex]::Match(
             (Get-Content Cargo.toml -Raw),
             '(?m)^version\s*=\s*"([^"]+)"'
@@ -52,6 +54,8 @@ jobs:
           if (!$version) {
             throw "Could not read Cargo.toml version"
           }
+
+          Write-Host "QUANT version: $version"
 
           $headers = @{
             Accept = "application/vnd.github+json"
@@ -108,6 +112,8 @@ jobs:
 
           "QUANT_VERSION=$version" >> $env:GITHUB_ENV
 
+          Write-Host "Runtime tools installed and verified."
+
       - name: Check Windows sources
         run: cargo check --locked --all-targets
 
@@ -126,19 +132,25 @@ jobs:
       - name: Build Windows application
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
+
           .\sestavit.ps1
 
           if (!(Test-Path "target\release\QUANT.exe")) {
             throw "QUANT.exe was not produced"
           }
 
-          if ($LASTEXITCODE -ne 0) {
-            throw "Windows compilation failed"
+          if (!(Test-Path ".\QUANT.exe")) {
+            throw "Final QUANT.exe was not copied"
           }
+
+          Write-Host "Windows application compiled successfully."
 
       - name: Verify Windows package
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
+
           $check = Start-Process `
             -FilePath ".\QUANT.exe" `
             -ArgumentList "--check-package" `
@@ -147,26 +159,69 @@ jobs:
             -WindowStyle Hidden
 
           if ($check.ExitCode -ne 0) {
-            throw "Windows package verification failed"
+            throw "Windows package verification failed with exit code $($check.ExitCode)"
           }
+
+          Write-Host "Windows package verification passed."
 
       - name: Build portable Windows ZIP
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
+
           .\portable.ps1 -Destination ".\dist"
 
-          if ($LASTEXITCODE -ne 0) {
-            throw "Portable package creation failed"
+          $zip = Get-ChildItem `
+            -LiteralPath ".\dist" `
+            -Filter "QUANT-*-Windows-x64.zip" `
+            -File |
+            Select-Object -First 1
+
+          if (!$zip) {
+            throw "Portable ZIP was not generated"
           }
 
-      - name: Install WiX
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+
+          $archive = [System.IO.Compression.ZipFile]::OpenRead($zip.FullName)
+
+          try {
+            $requiredEntries = @(
+              "QUANT/QUANT.exe",
+              "QUANT/tools/ffmpeg.exe",
+              "QUANT/tools/node.exe",
+              "QUANT/tools/yt-dlp.exe",
+              "QUANT/tools/onnxruntime.dll"
+            )
+
+            $entryNames = @($archive.Entries | ForEach-Object { $_.FullName })
+
+            foreach ($entry in $requiredEntries) {
+              if ($entryNames -notcontains $entry) {
+                throw "Missing required portable package file: $entry"
+              }
+            }
+          }
+          finally {
+            $archive.Dispose()
+          }
+
+          Write-Host "Portable package successfully created and verified."
+          Write-Host "File: $($zip.FullName)"
+          Write-Host "Size: $([math]::Round($zip.Length / 1MB, 2)) MB"
+
+      - name: Install WiX Toolset
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
+
           dotnet tool install --global wix --version 4.0.6
 
           if ($LASTEXITCODE -ne 0) {
             throw "WiX installation failed"
           }
+
+          "$env:USERPROFILE\.dotnet\tools" >> $env:GITHUB_PATH
 
           $env:PATH = "$env:USERPROFILE\.dotnet\tools;$env:PATH"
 
@@ -176,9 +231,13 @@ jobs:
             throw "WiX extension installation failed"
           }
 
+          Write-Host "WiX Toolset and Burn extension installed."
+
       - name: Configure Windows installer download URL
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
+
           $path = "installer\Bundle.wxs"
           $bundle = [System.IO.File]::ReadAllText($path)
 
@@ -198,10 +257,17 @@ jobs:
             [System.Text.UTF8Encoding]::new($false)
           )
 
+          Write-Host "Installer URL configured: $newUrl"
+
       - name: Build Windows installers
         shell: pwsh
         run: |
-          $zip = Get-ChildItem ".\dist" -Filter "QUANT-*-Windows-x64.zip" |
+          $ErrorActionPreference = "Stop"
+
+          $zip = Get-ChildItem `
+            -LiteralPath ".\dist" `
+            -Filter "QUANT-*-Windows-x64.zip" `
+            -File |
             Select-Object -First 1
 
           if (!$zip) {
@@ -210,13 +276,26 @@ jobs:
 
           .\installer\build.ps1 -Archive $zip.FullName
 
-          if (!(Test-Path ".\dist\QUANT-Setup.exe")) {
-            throw "Windows setup executable missing"
+          $required = @(
+            ".\dist\QUANT-Setup.exe",
+            ".\dist\QUANT-Setup.msi"
+          )
+
+          foreach ($file in $required) {
+            if (!(Test-Path $file)) {
+              throw "Installer output missing: $file"
+            }
+
+            $item = Get-Item $file
+
+            if ($item.Length -eq 0) {
+              throw "Installer output is empty: $file"
+            }
+
+            Write-Host "$($item.Name): $([math]::Round($item.Length / 1MB, 2)) MB"
           }
 
-          if (!(Test-Path ".\dist\QUANT-Setup.msi")) {
-            throw "Windows MSI missing"
-          }
+          Write-Host "Windows installers successfully created."
 
       - name: Upload Windows release files
         uses: actions/upload-artifact@v4
@@ -312,12 +391,16 @@ jobs:
 
           cp "$APPIMAGE" dist/QUANT-Linux-x86_64.AppImage
 
+          chmod +x dist/QUANT-Linux-x86_64.AppImage
+
+          echo "Linux AppImage successfully created."
+          ls -lh dist/QUANT-Linux-x86_64.AppImage
+
       - name: Upload Linux release files
         uses: actions/upload-artifact@v4
         with:
           name: linux-release-assets
-          path: |
-            dist/*.AppImage
+          path: dist/QUANT-Linux-x86_64.AppImage
           if-no-files-found: error
           retention-days: 7
 
@@ -347,7 +430,7 @@ jobs:
           APPIMAGE_EXTRACT_AND_RUN: 1
           LIBGL_ALWAYS_SOFTWARE: 1
         run: |
-          chmod +x dist/*.AppImage
+          chmod +x dist/QUANT-Linux-x86_64.AppImage
 
           Xvfb :9 -screen 0 1280x800x24 &
           sleep 2
@@ -369,8 +452,11 @@ jobs:
 
           test "$(identify -format %k window.png)" -gt 100
 
+          echo "Linux AppImage smoke test passed."
+
   publish-nightly:
     name: Create Nightly Draft Release
+
     needs:
       - windows
       - linux-smoke
@@ -401,6 +487,9 @@ jobs:
             sort -z |
             xargs -0 sha256sum > SHA256SUMS
 
+          echo "Generated checksums:"
+          cat SHA256SUMS
+
           echo "Release assets:"
           find windows linux -type f
 
@@ -419,9 +508,14 @@ jobs:
 
           Commit: $GITHUB_SHA
 
-          Includes Windows x64 installers and portable ZIP, plus Linux x86_64 AppImage.
+          Includes:
+          - Windows x64 portable ZIP
+          - Windows online installer
+          - Windows offline MSI installer
+          - Linux x86_64 AppImage
+          - SHA256 checksums
 
-          This is a draft prerelease. Review the assets and publish it when ready." \
+          This is an automated nightly prerelease. Review the assets before publishing." \
             --draft \
             --prerelease
 
@@ -430,5 +524,6 @@ jobs:
             --json url \
             --jq .url)
 
-          echo "## Nightly draft created" >> "$GITHUB_STEP_SUMMARY"
-          echo "$RELEASE_URL" >> "$GITHUB_STEP_SUMMARY"
+          echo "## QUANT Nightly Draft Created" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "Release: $RELEASE_URL" >> "$GITHUB_STEP_SUMMARY"
